@@ -1,0 +1,1270 @@
+/* eslint-env worker */
+// 紙のふち（四すみ）を探す係。画面を止めないよう、裏側（Web Worker）で動く。
+// OpenCV.js（画像処理の部品、約10MB）はここでだけ読み込む。
+// 読み込めなくてもアプリ本体は動く（そのときは手で四すみを合わせてもらう）。
+//
+// 探し方（長い辺640pxの小さな写しの上で行う）:
+//   1) 候補を集める
+//      a. 輪郭から … 細かい模様（文字・木目）をならしてから、赤・緑・青・白黒のそれぞれで
+//         ふちの線（Canny）→ 太らせる → 輪郭 → 「4つの角の、へこみのない形」。
+//         明るさで二つに分けた形（しきい値）、「机の色（写真のふち近くの色）と違う所」をひとかたまりにした形からも集める。
+//      b. まっすぐな線から … ふちの線から線分を拾い、同じ線の上のものをまとめ、
+//         向かい合う2本ずつを組み合わせて四角を作る。
+//         （木目の机や、絵柄の多い名刺では、輪郭がきれいな四角にならず a では候補が1つも出ないため）
+//   2) 候補を確かめる … 四角の4辺それぞれで「すぐ内側とすぐ外側の色の差」を測り、4辺ともはっきりしている四角だけを残す。
+//        さらに、4辺が「まっすぐな線分の上にあるか」（支え）で、確かさの段階（strict / partial）をつける。
+//        指で1つのすみが隠れていても、ほかの3つのすみが確かで、向かい合う辺がほぼ平行なら partial にする
+//        （隠れたすみは、そこにつながる2辺を延ばして交わる所＝見えている3つのすみから決まる）。
+//   3) 選ぶ
+//      ・輪郭からの四角は、いちばんはっきりした四角と同じくらい確かなものを残し、
+//        「辺を2本以上共有する、ひと回り大きい四角」（＝色つきの帯まで含めた紙ぜんたい）へ広げ、いちばん大きいものを選ぶ。
+//        それをすっぽりふくむ、支えの確かな四角があれば、そちらにする
+//        （選んだ四角のふちがまっすぐなら「帯の分だけ広げた形」に限る。名刺の下のノートなど、別の物へは広げない）。
+//      ・輪郭から取れなかったときは、線から作った四角のうち、支えの確かなものを選ぶ。
+//      ・紙の中の区切り（写真の帯・色の帯）で止まっていたら、1辺を外側の平行な線に置きかえて、紙ぜんたいへ広げる。
+//        （縦長の名刺で、上が写真・下が白地のとき、白地だけで止まらないように）
+//      ・小さすぎる四角（キーボードのキーなど）、辺の線がすみを越えて先へ続いている四角（机のはし・木目のすじなど）は返さない。
+//        選んだ四角がこれで落ちたら、次に大きい四角で、同じ確かめをやり直す。
+//      ・選んだ四角の外側に、紙のふちと紙のすみが確かめられたら、いちばん外側に見えている紙のふちまで広げる。
+//        （紙の中の写真の四角を選んでしまったとき。紙が画面からはみ出している辺は、画面のはしまで＝clipped）
+//   4) 仕上げ … 4辺それぞれを、色がいちばん大きく変わる位置へ寄せ直し、辺と辺の交点を四すみにする。
+//        （角の丸い名刺でも、まっすぐな辺から四すみを決められる）
+
+let cvMod = null;
+let initPromise = null;
+
+function init(url) {
+  if (initPromise) return initPromise;
+  initPromise = new Promise((resolve, reject) => {
+    try {
+      importScripts(url);
+      const c = self.cv;
+      if (!c) throw new Error('OpenCV を読み込めませんでした');
+      const done = (m) => { cvMod = m; resolve(true); };
+      if (c.Mat) done(c);
+      // 新しい版は「準備ができたら渡す約束（Promise）」が返る
+      else if (typeof c.then === 'function') c.then((m) => done(m), (e) => reject(e));
+      else c.onRuntimeInitialized = () => done(c);
+    } catch (e) {
+      reject(e);
+    }
+  });
+  return initPromise;
+}
+
+// ───────── 色の差を測る道具（OpenCV を使わない、ただの計算） ─────────
+
+const MIN_AREA_RATIO = 0.045; // 画面の4.5%より小さい四角は相手にしない（縦長の画面で、横向きの名刺が横幅の約36%にあたる）
+const MIN_CONTRAST = 30;     // 内側と外側の色の差の下限（赤・緑・青の差の合計。0〜765）
+const REL_CONTRAST = 0.45;   // いちばんはっきりした四角の何割以上なら「同じくらい確か」とみなすか
+const MAX_COS = 0.65;        // 角の開き具合の限度（これより大きいと、つぶれすぎた四角）
+
+/** (x,y) の色をなめらかに読む。画像の外なら null */
+function colorAt(buf, w, h, x, y) {
+  const fx = x - 0.5, fy = y - 0.5;
+  if (fx < 0 || fy < 0 || fx > w - 1 || fy > h - 1) return null;
+  const x0 = Math.floor(fx), y0 = Math.floor(fy);
+  const x1 = Math.min(w - 1, x0 + 1), y1 = Math.min(h - 1, y0 + 1);
+  const ax = fx - x0, ay = fy - y0;
+  const i00 = (y0 * w + x0) * 4, i10 = (y0 * w + x1) * 4, i01 = (y1 * w + x0) * 4, i11 = (y1 * w + x1) * 4;
+  const out = [0, 0, 0];
+  for (let c = 0; c < 3; c++) {
+    out[c] = (buf[i00 + c] * (1 - ax) + buf[i10 + c] * ax) * (1 - ay) + (buf[i01 + c] * (1 - ax) + buf[i11 + c] * ax) * ay;
+  }
+  return out;
+}
+
+const colorDiff = (a, b) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
+
+function median(arr) {
+  if (!arr.length) return 0;
+  const s = [...arr].sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+
+/** 四角形の向き（時計回りかどうか）に合わせた、各辺の「内向きの法線」を返す */
+function edgeFrames(pts) {
+  let area2 = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = pts[i], b = pts[(i + 1) % 4];
+    area2 += a.x * b.y - b.x * a.y;
+  }
+  const sign = area2 >= 0 ? 1 : -1;
+  const frames = [];
+  for (let i = 0; i < 4; i++) {
+    const a = pts[i], b = pts[(i + 1) % 4];
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const len = Math.hypot(dx, dy) || 1;
+    frames.push({ a, b, len, nx: (-dy / len) * sign, ny: (dx / len) * sign });
+  }
+  return frames;
+}
+
+/**
+ * 4辺それぞれの「内側と外側の色の差」。
+ * 辺に沿って何か所かで内側と外側の色の差を測り、小さいほうから4分の1の位置の値を、その辺の確かさにする。
+ * （中央値ではなく4分の1の位置を使うのは、「辺のほとんど全部で色が変わっている」ときだけ大きな値にするため。
+ *   紙のふちに途中までしか沿っていない、ななめにそれた線は小さくなる。指が少しかかったくらいでは下がらない）
+ */
+function edgeContrasts(buf, w, h, pts, d = 4) {
+  return edgeStats(buf, w, h, pts, d).map((s) => s.q25);
+}
+
+/** 4辺それぞれの { q25: 小さいほうから4分の1の位置の色の差, cov: 色の差がはっきりある所の割合（0〜1） } */
+function edgeStats(buf, w, h, pts, d = 4) {
+  return edgeFrames(pts).map((e) => {
+    const vals = [];
+    const K = 24;
+    let brighter = 0; // 内側のほうが明るい所の数 − 暗い所の数（この辺の「色の向き」）
+    for (let k = 0; k < K; k++) {
+      const f = 0.12 + (0.76 * k) / (K - 1);
+      const px = e.a.x + (e.b.x - e.a.x) * f, py = e.a.y + (e.b.y - e.a.y) * f;
+      const inside = colorAt(buf, w, h, px + e.nx * d, py + e.ny * d);
+      const outside = colorAt(buf, w, h, px - e.nx * d, py - e.ny * d);
+      const v = inside && outside ? colorDiff(inside, outside) : 0; // 画像の端にぴったりの辺は「差なし」とみなす
+      vals.push(v);
+      if (v >= MIN_CONTRAST) brighter += inside[0] + inside[1] + inside[2] >= outside[0] + outside[1] + outside[2] ? 1 : -1;
+    }
+    // 両はし（すみの近く）で、内と外の色が「同じ向きに」はっきり違う所の数（7か所のうち）。
+    // 紙のふちなら、すみの近くでも「内が明るい（または暗い）」がそろう。木目の上にたまたま引いた線ではそろわない
+    const near = (from, to) => {
+      let pos = 0, neg = 0;
+      for (let k = 0; k < 7; k++) {
+        const f = from + ((to - from) * k) / 6;
+        const px = e.a.x + (e.b.x - e.a.x) * f, py = e.a.y + (e.b.y - e.a.y) * f;
+        const ox = px - e.nx * d, oy = py - e.ny * d;
+        if (ox < 6 || oy < 6 || ox > w - 6 || oy > h - 6) continue; // 画像のはしは、あてにしない
+        const inside = colorAt(buf, w, h, px + e.nx * d, py + e.ny * d);
+        const outside = colorAt(buf, w, h, ox, oy);
+        if (!inside || !outside || colorDiff(inside, outside) < MIN_CONTRAST) continue;
+        if (inside[0] + inside[1] + inside[2] >= outside[0] + outside[1] + outside[2]) pos += 1; else neg += 1;
+      }
+      return Math.max(pos, neg);
+    };
+    const e0 = near(0.03, 0.18), e1 = near(0.97, 0.82);
+    // すみを越えた先（辺の長さの6〜30%）でも、同じ向きで、同じくらい強い色の差が続いている所の数（7か所のうち）。画像の外なら -1。
+    // 紙の中の区切りで止まった四角は、辺を延ばした先にも紙のふちが続いている。
+    // （木目に沿った辺では、先にも木目のすじが続くが、紙のふちほど色は違わない。だから「この辺の色の差の半分以上」を条件にする）
+    const strong = Math.max(MIN_CONTRAST, median(vals) * 0.5);
+    const beyond = (from, to) => {
+      let n = 0;
+      for (let k = 0; k < 7; k++) {
+        const f = from + ((to - from) * k) / 6;
+        const px = e.a.x + (e.b.x - e.a.x) * f, py = e.a.y + (e.b.y - e.a.y) * f;
+        const inside = colorAt(buf, w, h, px + e.nx * d, py + e.ny * d);
+        const outside = colorAt(buf, w, h, px - e.nx * d, py - e.ny * d);
+        if (!inside || !outside) return -1;
+        if (colorDiff(inside, outside) < strong) continue;
+        const sgn = inside[0] + inside[1] + inside[2] >= outside[0] + outside[1] + outside[2] ? 1 : -1;
+        if (sgn * brighter > 0) n += 1;
+      }
+      return n;
+    };
+    const c0 = beyond(-0.06, -0.3), c1 = beyond(1.06, 1.3);
+    const ends = Math.min(e0, e1);
+    vals.sort((p, q) => p - q);
+    return { q25: vals[Math.floor((K - 1) * 0.25)], cov: vals.filter((v) => v >= MIN_CONTRAST).length / K, ends, e0, e1, c0, c1 };
+  });
+}
+
+function maxCosine(pts) {
+  let worst = 0;
+  for (let i = 0; i < 4; i++) {
+    const p0 = pts[(i + 3) % 4], p1 = pts[i], p2 = pts[(i + 1) % 4];
+    const ax = p0.x - p1.x, ay = p0.y - p1.y, bx = p2.x - p1.x, by = p2.y - p1.y;
+    const cos = Math.abs((ax * bx + ay * by) / ((Math.hypot(ax, ay) || 1) * (Math.hypot(bx, by) || 1)));
+    if (cos > worst) worst = cos;
+  }
+  return worst;
+}
+
+/** 点 p から、u→v を通る直線までの距離 */
+function distToLine(p, u, v) {
+  const dx = v.x - u.x, dy = v.y - u.y;
+  const len = Math.hypot(dx, dy) || 1;
+  return Math.abs((p.x - u.x) * dy - (p.y - u.y) * dx) / len;
+}
+
+/** 内側の四角 inner の辺のうち、外側の四角 outer の辺の上に乗っているものの数 */
+function sharedEdges(inner, outer, tol) {
+  let n = 0;
+  for (let i = 0; i < 4; i++) {
+    const p = inner[i], q = inner[(i + 1) % 4];
+    for (let j = 0; j < 4; j++) {
+      const u = outer[j], v = outer[(j + 1) % 4];
+      if (distToLine(p, u, v) <= tol && distToLine(q, u, v) <= tol) { n += 1; break; }
+    }
+  }
+  return n;
+}
+
+/**
+ * 外側の四角 outer が、内側の四角 inner を「帯の分だけ広げた形」になっているか。
+ * inner の辺のうち outer の辺に乗っていないものは、outer のいちばん近い辺と「ほぼ平行に、同じくらい離れて」いなければならない
+ * （色つきの帯は幅が一定なので、帯の外側のふちは内側のふちと平行になる）。
+ * 片方の端だけがくっついて、もう片方が離れていく形は、机の明るい所などへ斜めに広がった四角なので、広げない。
+ */
+function isBandExpansion(inner, outer, tol) {
+  let shared = 0;
+  for (let i = 0; i < 4; i++) {
+    const p = inner[i], q = inner[(i + 1) % 4];
+    let best = null;
+    for (let j = 0; j < 4; j++) {
+      const u = outer[j], v = outer[(j + 1) % 4];
+      const dp = distToLine(p, u, v), dq = distToLine(q, u, v);
+      if (!best || Math.max(dp, dq) < Math.max(best.dp, best.dq)) best = { dp, dq };
+    }
+    if (best.dp <= tol && best.dq <= tol) { shared += 1; continue; }
+    const near = Math.min(best.dp, best.dq), far = Math.max(best.dp, best.dq);
+    if (near < far * 0.4) return false;
+  }
+  return shared >= 2;
+}
+
+/** 机の色の見当をつける：写真のふち近く（幅3%の帯）の色の中央値 */
+function borderColor(buf, w, h) {
+  const band = Math.max(2, Math.round(Math.min(w, h) * 0.03));
+  const rs = [], gs = [], bs = [];
+  const add = (x, y) => { const i = (y * w + x) * 4; rs.push(buf[i]); gs.push(buf[i + 1]); bs.push(buf[i + 2]); };
+  for (let y = 0; y < h; y += 2) {
+    const edgeRow = y < band || y >= h - band;
+    for (let x = 0; x < w; x += 2) {
+      if (edgeRow || x < band || x >= w - band) add(x, y);
+    }
+  }
+  return [median(rs), median(gs), median(bs)];
+}
+
+function intersect(l1, l2) {
+  const d1x = l1.b.x - l1.a.x, d1y = l1.b.y - l1.a.y;
+  const d2x = l2.b.x - l2.a.x, d2y = l2.b.y - l2.a.y;
+  const den = d1x * d2y - d1y * d2x;
+  if (Math.abs(den) < 1e-9) return null;
+  const t = ((l2.a.x - l1.a.x) * d2y - (l2.a.y - l1.a.y) * d2x) / den;
+  return { x: l1.a.x + d1x * t, y: l1.a.y + d1y * t };
+}
+
+/**
+ * 仕上げ。4辺それぞれを「色がいちばん大きく変わる位置」へ寄せ直して、辺どうしの交点を四すみにする。
+ * range は、辺から内外へ何 px まで探すか。
+ */
+function refineQuad(buf, w, h, pts, range) {
+  const frames = edgeFrames(pts);
+  const lines = frames.map((e) => {
+    const found = [];
+    const K = 28;
+    for (let k = 0; k < K; k++) {
+      const f = 0.1 + (0.8 * k) / (K - 1);
+      const px = e.a.x + (e.b.x - e.a.x) * f, py = e.a.y + (e.b.y - e.a.y) * f;
+      let bestO = null, bestG = 0;
+      for (let o = -range; o <= range + 1e-9; o += 0.5) {
+        const c1 = colorAt(buf, w, h, px + e.nx * (o + 1.5), py + e.ny * (o + 1.5));
+        const c2 = colorAt(buf, w, h, px + e.nx * (o - 1.5), py + e.ny * (o - 1.5));
+        if (!c1 || !c2) continue;
+        const g = colorDiff(c1, c2);
+        if (g > bestG) { bestG = g; bestO = o; }
+      }
+      if (bestO !== null && bestG >= MIN_CONTRAST * 0.5) found.push({ f, o: bestO });
+    }
+    if (found.length < 8) return { a: e.a, b: e.b };
+    // 外れた点（文字や影に引っぱられた所）を捨ててから、まっすぐな線を当てはめる
+    const med = median(found.map((p) => p.o));
+    const good = found.filter((p) => Math.abs(p.o - med) <= 2);
+    if (good.length < 6) return { a: e.a, b: e.b };
+    let sf = 0, so = 0, sff = 0, sfo = 0;
+    for (const p of good) { sf += p.f; so += p.o; sff += p.f * p.f; sfo += p.f * p.o; }
+    const n = good.length;
+    const den = n * sff - sf * sf;
+    const slope = Math.abs(den) > 1e-9 ? (n * sfo - sf * so) / den : 0;
+    const base = (so - slope * sf) / n;
+    const clamp = (v) => Math.max(-range, Math.min(range, v));
+    const o0 = clamp(base), o1 = clamp(base + slope);
+    return {
+      a: { x: e.a.x + e.nx * o0, y: e.a.y + e.ny * o0 },
+      b: { x: e.b.x + e.nx * o1, y: e.b.y + e.ny * o1 },
+    };
+  });
+  const out = [];
+  for (let i = 0; i < 4; i++) {
+    const p = intersect(lines[(i + 3) % 4], lines[i]);
+    // 交点が元のすみから大きく外れたら、その角は元のまま（計算が暴れたときの安全策）
+    if (!p || Math.hypot(p.x - pts[i].x, p.y - pts[i].y) > range * 3) out.push({ x: pts[i].x, y: pts[i].y });
+    else out.push(p);
+  }
+  return out;
+}
+
+// ───────── まっすぐな線から四角を組み立てる道具 ─────────
+// 木目の机や、絵柄の多い名刺では、輪郭がきれいな四角にならず候補が1つも出ないことがある。
+// そこで「まっすぐな線（線分）」を拾い、向かい合う2本ずつを組み合わせて四角を作る。
+// 同じ線分を使って、四角の4辺が「本当にまっすぐなふちの上にあるか」（支え）も測る。
+
+const sinDeg = (deg) => Math.sin((deg * Math.PI) / 180);
+const SIN_GROUP = sinDeg(4);    // 同じ線とみなす、向きの差
+const LINE_COVER = 0.45;         // 四角の辺が、もとの線の線分でどれだけ埋まっていればよいか
+const PAIRS_PER_DIR = 48;        // 向かい合う2本の組を、向き（20度きざみ）ごとに何組まで使うか
+const SIN_REFIT = sinDeg(5);    // 線を当てはめ直すときに集める線分の、向きの差
+const SIN_SAME = sinDeg(2);     // 同じ線が2つできたとみなす、向きの差
+const SIN_PARALLEL = sinDeg(10); // 向かい合う2辺とみなす、向きの差（名刺は長方形。少し斜めから写しても、向かい合う辺の向きはあまり違わない）
+const SIN_RECT = sinDeg(8);      // すみが1つ隠れた四角を認めるときの、向かい合う辺の向きの差の上限
+const SIN_SUPPORT = sinDeg(6);   // 辺を支える線分とみなす、向きの差
+const SIN_GROW = sinDeg(8);      // 紙ぜんたいへ広げるとき、もとの辺と「ほぼ平行」とみなす向きの差
+const GROW_ENDS = 5;             // 広げるとき、延ばした辺のすみ近く（7か所）のうち、内外の色がそろって違えばよい数
+const OVERSHOOT = 0.6;           // 辺の線が、すみを越えた先でもこの割合以上続いていたら「先へ続いている」とみなす
+const MAX_ALTS = 3;               // 選んだ四角が最後の確かめで落ちたとき、次の候補を何個まで試すか
+const SMALL_AREA_RATIO = 0.10;   // これより小さい四角は、輪郭から取れて、4辺ともまっすぐなふちに支えられたものだけ
+
+/** ふちの線の絵から、まっすぐな線分を取り出す（長い順） */
+function findSegments(cv, edges, w, h) {
+  const out = [];
+  const lines = new cv.Mat();
+  try {
+    const minLen = Math.max(18, Math.round(Math.max(w, h) * 0.045));
+    cv.HoughLinesP(edges, lines, 1, Math.PI / 180, 22, minLen, 5);
+    const d = lines.data32S;
+    for (let i = 0; i < lines.rows; i++) {
+      const x1 = d[i * 4] + 0.5, y1 = d[i * 4 + 1] + 0.5, x2 = d[i * 4 + 2] + 0.5, y2 = d[i * 4 + 3] + 0.5;
+      const len = Math.hypot(x2 - x1, y2 - y1);
+      if (len < 1) continue;
+      out.push({ x1, y1, x2, y2, len, ux: (x2 - x1) / len, uy: (y2 - y1) / len });
+    }
+  } finally {
+    lines.delete();
+  }
+  out.sort((a, b) => b.len - a.len);
+  return out;
+}
+
+/** 区間の集まりをまとめる（すき間が gap 以下ならつなぐ） */
+/** ふちの線をなぞって折れ線にし、まっすぐで長い区間を線分として取り出す */
+function polySegments(cv, edges, w, h) {
+  const minLen = Math.max(18, Math.round(Math.max(w, h) * 0.045));
+  const out = [];
+  const tmp = edges.clone();
+  const contours = new cv.MatVector();
+  const hier = new cv.Mat();
+  try {
+    cv.findContours(tmp, contours, hier, cv.RETR_LIST, cv.CHAIN_APPROX_NONE);
+    const n = contours.size();
+    for (let i = 0; i < n; i++) {
+      const c = contours.get(i);
+      try {
+        if (c.rows < minLen) continue;
+        const approx = new cv.Mat();
+        try {
+          cv.approxPolyDP(c, approx, 1.5, true);
+          const d = approx.data32S, m = approx.rows;
+          for (let k = 0; k < m; k++) {
+            const x1 = d[k * 2] + 0.5, y1 = d[k * 2 + 1] + 0.5, x2 = d[((k + 1) % m) * 2] + 0.5, y2 = d[((k + 1) % m) * 2 + 1] + 0.5;
+            const len = Math.hypot(x2 - x1, y2 - y1);
+            if (len < minLen) continue;
+            out.push({ x1, y1, x2, y2, len, ux: (x2 - x1) / len, uy: (y2 - y1) / len });
+          }
+        } finally { approx.delete(); }
+      } finally { c.delete(); }
+    }
+  } finally { tmp.delete(); contours.delete(); hier.delete(); }
+  return out;
+}
+
+function mergeIntervals(ints, gap) {
+  if (!ints.length) return [];
+  ints.sort((a, b) => a[0] - b[0]);
+  const out = [[ints[0][0], ints[0][1]]];
+  for (let i = 1; i < ints.length; i++) {
+    const last = out[out.length - 1];
+    if (ints[i][0] <= last[1] + gap) { if (ints[i][1] > last[1]) last[1] = ints[i][1]; } else out.push([ints[i][0], ints[i][1]]);
+  }
+  return out;
+}
+
+/** まとめた区間のうち、lo〜hi に重なる長さ */
+function covered(ints, lo, hi) {
+  let sum = 0;
+  for (const [a, b] of ints) {
+    const x = Math.max(a, lo), y = Math.min(b, hi);
+    if (y > x) sum += y - x;
+  }
+  return sum;
+}
+
+/** 同じ直線の上にある線分をまとめて「線」にする */
+function groupLines(segs) {
+  // 1) 長い線分から順に、同じ線の上にあるものをまとめる（あらい仕分け）
+  const seeds = [];
+  for (const s of segs) {
+    let hit = false;
+    for (const c of seeds) {
+      if (Math.abs(c.ux * s.uy - c.uy * s.ux) > SIN_GROUP) continue;
+      if (Math.abs((s.x1 - c.px) * c.uy - (s.y1 - c.py) * c.ux) > 3) continue;
+      if (Math.abs((s.x2 - c.px) * c.uy - (s.y2 - c.py) * c.ux) > 3) continue;
+      hit = true;
+      break;
+    }
+    if (!hit) seeds.push({ px: s.x1, py: s.y1, ux: s.ux, uy: s.uy });
+  }
+  // 2) それぞれの線を、近くの線分ぜんぶに当てはめ直す（2回）。
+  //    1本の短い線分の向きだけで決めると、紙の辺が途中で切れているとき（写真の帯・指）に、先のほうでずれてしまうため
+  const groups = [];
+  for (const g of seeds) {
+    let members = [];
+    for (let round = 0; round < 2; round++) {
+      members = segs.filter((s) => Math.abs(g.ux * s.uy - g.uy * s.ux) <= SIN_REFIT
+        && Math.abs((s.x1 - g.px) * g.uy - (s.y1 - g.py) * g.ux) <= 4.5
+        && Math.abs((s.x2 - g.px) * g.uy - (s.y2 - g.py) * g.ux) <= 4.5);
+      if (!members.length) break;
+      let sw = 0, mx = 0, my = 0;
+      for (const s of members) { sw += 2 * s.len; mx += (s.x1 + s.x2) * s.len; my += (s.y1 + s.y2) * s.len; }
+      mx /= sw; my /= sw;
+      let sxx = 0, sxy = 0, syy = 0;
+      for (const s of members) {
+        for (const [x, y] of [[s.x1, s.y1], [s.x2, s.y2]]) { const dx = x - mx, dy = y - my; sxx += s.len * dx * dx; sxy += s.len * dx * dy; syy += s.len * dy * dy; }
+      }
+      const ang = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+      g.px = mx; g.py = my; g.ux = Math.cos(ang); g.uy = Math.sin(ang);
+    }
+    if (!members.length) continue;
+    const ints = [];
+    for (const s of members) {
+      // 当てはめ直したあとの線に、ぴったり近いものだけを数える
+      if (Math.abs((s.x1 - g.px) * g.uy - (s.y1 - g.py) * g.ux) > 3 || Math.abs((s.x2 - g.px) * g.uy - (s.y2 - g.py) * g.ux) > 3) continue;
+      const t1 = (s.x1 - g.px) * g.ux + (s.y1 - g.py) * g.uy, t2 = (s.x2 - g.px) * g.ux + (s.y2 - g.py) * g.uy;
+      ints.push(t1 < t2 ? [t1, t2] : [t2, t1]);
+    }
+    if (!ints.length) continue;
+    g.ints = mergeIntervals(ints, 6);
+    g.cover = g.ints.reduce((sum, r) => sum + (r[1] - r[0]), 0);
+    g.t0 = g.ints[0][0];
+    g.t1 = g.ints[g.ints.length - 1][1];
+    groups.push(g);
+  }
+  // 3) 同じ線になったものを1つにする（長いほうを残す）
+  groups.sort((p, q) => q.cover - p.cover);
+  const out = [];
+  for (const g of groups) {
+    const gm = (g.t0 + g.t1) / 2, gx = g.px + g.ux * gm, gy = g.py + g.uy * gm;
+    const dup = out.some((k) => Math.abs(k.ux * g.uy - k.uy * g.ux) <= SIN_SAME
+      && Math.abs((gx - k.px) * k.uy - (gy - k.py) * k.ux) <= 2
+      && Math.abs((g.px + g.ux * g.t0 - k.px) * k.uy - (g.py + g.uy * g.t0 - k.py) * k.ux) <= 3
+      && Math.abs((g.px + g.ux * g.t1 - k.px) * k.uy - (g.py + g.uy * g.t1 - k.py) * k.ux) <= 3);
+    if (!dup) out.push(g);
+  }
+  return out;
+}
+
+/** 長い線から順に選ぶ。同じ向き（木目など）ばかりにならないよう、向きごとに上限をつける */
+function pickLines(groups, perBin = 22, total = 70) {
+  groups.sort((a, b) => b.cover - a.cover);
+  const bins = new Array(9).fill(0);
+  const out = [];
+  for (const g of groups) {
+    let ang = Math.atan2(g.uy, g.ux);
+    if (ang < 0) ang += Math.PI;
+    const b = Math.min(8, Math.floor(ang / (Math.PI / 9)));
+    if (bins[b] >= perBin) continue;
+    bins[b] += 1;
+    out.push(g);
+    if (out.length >= total) break;
+  }
+  return out;
+}
+
+function crossLines(a, b) {
+  const den = a.ux * b.uy - a.uy * b.ux;
+  if (Math.abs(den) < 1e-9) return null;
+  const t = ((b.px - a.px) * b.uy - (b.py - a.py) * b.ux) / den;
+  return { x: a.px + a.ux * t, y: a.py + a.uy * t };
+}
+
+/** 線の上の、点 p〜q の間が、その線の線分でどれだけ埋まっているか（0〜1） */
+function lineCover(line, p, q) {
+  const tp = (p.x - line.px) * line.ux + (p.y - line.py) * line.uy;
+  const tq = (q.x - line.px) * line.ux + (q.y - line.py) * line.uy;
+  const lo = Math.min(tp, tq), hi = Math.max(tp, tq);
+  if (hi - lo < 1) return 0;
+  return covered(line.ints, lo, hi) / (hi - lo);
+}
+
+/** 向かい合う線を2組えらんで、四角を作る */
+function lineQuads(lines, w, h, minArea) {
+  const minSep = Math.min(w, h) * 0.09;
+  const pairs = [];
+  for (let i = 0; i < lines.length; i++) {
+    const a = lines[i];
+    for (let j = i + 1; j < lines.length; j++) {
+      const b = lines[j];
+      if (Math.abs(a.ux * b.uy - a.uy * b.ux) > SIN_PARALLEL) continue;
+      const bm = (b.t0 + b.t1) / 2;
+      const bx = b.px + b.ux * bm, by = b.py + b.uy * bm;
+      if (Math.abs((bx - a.px) * a.uy - (by - a.py) * a.ux) < minSep) continue;
+      // 2本が、横にずれすぎていないこと（向かい合っていること）
+      const e0 = (b.px + b.ux * b.t0 - a.px) * a.ux + (b.py + b.uy * b.t0 - a.py) * a.uy;
+      const e1 = (b.px + b.ux * b.t1 - a.px) * a.ux + (b.py + b.uy * b.t1 - a.py) * a.uy;
+      const lo = Math.max(a.t0, Math.min(e0, e1)), hi = Math.min(a.t1, Math.max(e0, e1));
+      if (hi - lo < Math.min(a.t1 - a.t0, Math.abs(e1 - e0)) * 0.4) continue;
+      pairs.push({ a, b, weight: Math.min(a.cover, b.cover) });
+    }
+  }
+  // 向きごとに、長い組から選ぶ（木目のような同じ向きの長い線ばかりで、枠がうまらないように）
+  pairs.sort((p, q) => q.weight - p.weight);
+  const P = [];
+  const perDir = new Array(9).fill(0);
+  for (const p of pairs) {
+    let ang = Math.atan2(p.a.uy, p.a.ux);
+    if (ang < 0) ang += Math.PI;
+    const b = Math.min(8, Math.floor(ang / (Math.PI / 9)));
+    if (perDir[b] >= PAIRS_PER_DIR) continue;
+    perDir[b] += 1;
+    P.push(p);
+  }
+  const quads = [];
+  const seen = new Set();
+  for (let i = 0; i < P.length; i++) {
+    const p = P[i];
+    for (let j = i + 1; j < P.length; j++) {
+      const q = P[j];
+      if (Math.abs(p.a.ux * q.a.ux + p.a.uy * q.a.uy) > 0.5) continue; // 60〜120度で交わる組だけ
+      const A = crossLines(p.a, q.a), B = crossLines(p.a, q.b), C = crossLines(p.b, q.b), D = crossLines(p.b, q.a);
+      if (!A || !B || !C || !D) continue;
+      const pts = [A, B, C, D];
+      if (pts.some((c) => c.x < -2 || c.y < -2 || c.x > w + 2 || c.y > h + 2)) continue;
+      let area2 = 0;
+      for (let k = 0; k < 4; k++) { const u = pts[k], v = pts[(k + 1) % 4]; area2 += u.x * v.y - v.x * u.y; }
+      const area = Math.abs(area2) / 2;
+      if (area < minArea) continue;
+      if (maxCosine(pts) > MAX_COS) continue;
+      const sides = [Math.hypot(B.x - A.x, B.y - A.y), Math.hypot(C.x - B.x, C.y - B.y), Math.hypot(D.x - C.x, D.y - C.y), Math.hypot(A.x - D.x, A.y - D.y)];
+      if (Math.max(...sides) > Math.min(...sides) * 3.6) continue;
+      // 4辺とも、もとの線の線分で半分以上埋まっていること
+      if (lineCover(p.a, A, B) < LINE_COVER || lineCover(q.b, B, C) < LINE_COVER || lineCover(p.b, C, D) < LINE_COVER || lineCover(q.a, D, A) < LINE_COVER) continue;
+      const key = pts.map((c) => `${Math.round(c.x / 2)},${Math.round(c.y / 2)}`).join('|');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      quads.push({ pts, area, method: 'lines' });
+      if (quads.length >= 600) return quads;
+    }
+  }
+  return quads;
+}
+
+/** 辺 a→b が、まっすぐな線分でどれだけ支えられているか。all=全体、head/tail=両はし（すみの近く） */
+function sideSupport(segs, a, b) {
+  const L = Math.hypot(b.x - a.x, b.y - a.y);
+  if (L < 1) return { all: 0, head: 0, tail: 0 };
+  const ux = (b.x - a.x) / L, uy = (b.y - a.y) / L;
+  const ints = [];
+  for (const s of segs) {
+    if (Math.abs(ux * s.uy - uy * s.ux) > SIN_SUPPORT) continue;
+    if (Math.abs((s.x1 - a.x) * uy - (s.y1 - a.y) * ux) > 3.5) continue;
+    if (Math.abs((s.x2 - a.x) * uy - (s.y2 - a.y) * ux) > 3.5) continue;
+    let t1 = (s.x1 - a.x) * ux + (s.y1 - a.y) * uy, t2 = (s.x2 - a.x) * ux + (s.y2 - a.y) * uy;
+    if (t1 > t2) { const t = t1; t1 = t2; t2 = t; }
+    if (t2 < 0 || t1 > L) continue;
+    ints.push([Math.max(0, t1), Math.min(L, t2)]);
+  }
+  const m = mergeIntervals(ints, 5);
+  const part = (lo, hi) => covered(m, lo * L, hi * L) / ((hi - lo) * L);
+  return { all: part(0.06, 0.94), head: part(0.06, 0.24), tail: part(0.76, 0.94) };
+}
+
+/**
+ * 辺 a→b の線が、両はしのすみを越えて、まだ先へ続いているか（0〜1）。
+ * 紙のふちは、すみで終わる。机のはしやキーボードのふちは、すみを越えて続く。
+ */
+function overshootEnds(segs, a, b, w, h) {
+  const L = Math.hypot(b.x - a.x, b.y - a.y);
+  if (L < 1) return [-1, -1];
+  const ux = (b.x - a.x) / L, uy = (b.y - a.y) / L;
+  const ints = [];
+  for (const s of segs) {
+    if (Math.abs(ux * s.uy - uy * s.ux) > SIN_SUPPORT) continue;
+    if (Math.abs((s.x1 - a.x) * uy - (s.y1 - a.y) * ux) > 3.5) continue;
+    if (Math.abs((s.x2 - a.x) * uy - (s.y2 - a.y) * ux) > 3.5) continue;
+    let t1 = (s.x1 - a.x) * ux + (s.y1 - a.y) * uy, t2 = (s.x2 - a.x) * ux + (s.y2 - a.y) * uy;
+    if (t1 > t2) { const t = t1; t1 = t2; t2 = t; }
+    ints.push([t1, t2]);
+  }
+  const m = mergeIntervals(ints, 5);
+  const inImage = (t) => { const x = a.x + ux * t, y = a.y + uy * t; return x >= 0 && y >= 0 && x <= w && y <= h; };
+  // すみから辺の長さの6%〜30%だけ先まで。そこが画像の外なら「測れない」(-1)
+  const part = (lo, hi) => (inImage(lo) && inImage(hi) ? covered(m, Math.min(lo, hi), Math.max(lo, hi)) / Math.abs(hi - lo) : -1);
+  return [part(-0.3 * L, -0.06 * L), part(1.06 * L, 1.3 * L)];
+}
+
+function overshoot(segs, a, b, w, h) {
+  return Math.max(...overshootEnds(segs, a, b, w, h));
+}
+
+/**
+ * 四角の4辺の支えから、確かさの段階を決める。
+ *   'strict'  … 4辺とも、すみの近くまでまっすぐなふちの上にある（紙のふちと考えてよい）
+ *   'partial' … 4辺ともほぼ支えがあり、支えのない所は1つのすみの近くだけ（指がすみにかかった紙など）
+ *   ''        … どちらでもない
+ */
+function supportGrade(segs, pts) {
+  return gradeOf([0, 1, 2, 3].map((i) => sideSupport(segs, pts[i], pts[(i + 1) % 4])), pts);
+}
+
+/** 向かい合う辺どうしが、ほぼ平行か（名刺・紙は長方形なので、少し斜めから写しても、向かい合う辺の向きはあまり違わない） */
+function nearRectangle(pts, maxSin) {
+  const dir = (a, b) => { const L = Math.hypot(b.x - a.x, b.y - a.y) || 1; return [(b.x - a.x) / L, (b.y - a.y) / L]; };
+  const d = [0, 1, 2, 3].map((i) => dir(pts[i], pts[(i + 1) % 4]));
+  return Math.abs(d[0][0] * d[2][1] - d[0][1] * d[2][0]) <= maxSin && Math.abs(d[1][0] * d[3][1] - d[1][1] * d[3][0]) <= maxSin;
+}
+
+function gradeOf(sup, pts) {
+  if (sup.every((s) => s.all >= 0.7 && s.head >= 0.4 && s.tail >= 0.4)) return 'strict';
+  // 支えの弱いはし。辺 i のおわり（tail）と、辺 i+1 のはじめ（head）は、同じすみ（pts[i+1]）
+  const weakCorners = new Set();
+  for (let i = 0; i < 4; i++) {
+    if (sup[i].head < 0.4) weakCorners.add(i);
+    if (sup[i].tail < 0.4) weakCorners.add((i + 1) % 4);
+  }
+  if (weakCorners.size > 1) return '';
+  if (sup.every((s) => s.all >= 0.6)) return 'partial';
+  // 3つのすみが確かで、残りの1つのすみ（指で隠れた所など）だけが見えないとき。
+  // 隠れたすみにつながる2辺は、4割以上が見えていればよい（4つ目のすみは、その2辺を延ばして交わる所＝見えている3つのすみから決まる）。
+  // ただし、向かい合う辺がほぼ平行な四角に限る（名刺は長方形。1辺だけ斜めに走る四角は、紙ではない）
+  if (weakCorners.size !== 1 || !pts || !nearRectangle(pts, SIN_RECT)) return '';
+  const k = [...weakCorners][0]; // 隠れたすみ pts[k] につながるのは、辺 k-1 と辺 k
+  const ok = sup.every((s, i) => s.all >= ((i === k || i === (k + 3) % 4) ? 0.4 : 0.6));
+  return ok ? 'partial' : '';
+}
+
+/**
+ * 四角の4辺とも、線がすみで終わっているか。
+ * 紙のふちは、すみで終わる。木目のすじ・机のはしは、すみを越えて同じ強さで続き、しかも、となりの辺のすみ近くには色の差がない。
+ *   ・辺の線が先へ続いていない（または、続いていても色の差は続いていない）
+ *   ・そうでなければ、となりの辺の、すみの近く（7か所）のうち GROW_ENDS か所以上で、内外の色がそろって違う
+ */
+function cornersClosed(buf, segs, w, h, pts) {
+  const st = edgeStats(buf, w, h, pts);
+  for (let i = 0; i < 4; i++) {
+    const os = overshootEnds(segs, pts[i], pts[(i + 1) % 4], w, h);
+    const iPrev = (i + 3) % 4, iNext = (i + 1) % 4;
+    const endA = (os[0] >= 0 && (os[0] < 0.35 || st[i].c0 <= 3)) || st[iPrev].e1 >= GROW_ENDS;
+    const endB = (os[1] >= 0 && (os[1] < 0.35 || st[i].c1 <= 3)) || st[iNext].e0 >= GROW_ENDS;
+    if (!endA || !endB) return false;
+  }
+  return true;
+}
+
+/** 四角 inner の四すみが、ぜんぶ四角 outer の中（少しのはみ出しは許す）にあるか */
+function insideQuad(inner, outer, tol) {
+  const frames = edgeFrames(outer);
+  return inner.every((p) => frames.every((e) => (p.x - e.a.x) * e.nx + (p.y - e.a.y) * e.ny >= -tol));
+}
+
+// ───────── 紙ぜんたい（いちばん外側に見えているふち）へ広げる ─────────
+// 選んだ四角が、紙の中の絵柄（写真の枠など）だったときの見直し。
+// 四角の各辺について「そのままの辺」「外側にある、ほぼ平行なまっすぐなふち」「画面のはし（紙がはみ出している）」を候補にし、
+// 4辺の組み合わせの中から、紙のふち・紙のすみだと確かめられる、いちばん大きい四角を選ぶ。
+
+const OUTER_MIN_GAIN = 1.15; // もとの四角より、これだけ大きくなるときだけ広げる
+const OUTER_COV = 0.6;       // 「ふち」とみなす、両側の色がはっきり違う所の割合
+const OUTER_TIGHT = 0.35;    // 2本とも外側の線でできたすみは、もとの四角のすぐ近く（となりの辺の長さのこの割合まで）にあること
+const OUTER_PER_SIDE = 6;    // 1辺あたり、外側の線を何本まで試すか（近い順）
+const OUTER_TRIES = 240;     // 組み合わせを、大きい順に何個まで確かめるか
+const OUTER_REL = 0.5;       // 延ばした先・すみを越えた先の「ふち」は、もとの辺の色の差のこの割合以上（木目のすじは、紙のふちほど色が違わない）
+const OUTER_WEAK = 0.25;     // いちばんはっきりした辺の、この割合より色の差が弱い辺は、紙のふちとみなさない（木目のすじ）
+
+/**
+ * 線分 a→b に沿って、両側（法線 n の側が「内」）の色の差を測る。
+ * n=測れた数, hits=色の差が min 以上の数, cov=その割合, pol=内が明るい数−暗い数, med=色の差の中央値
+ */
+function lineContrast(buf, w, h, a, b, nx, ny, min = MIN_CONTRAST, d = 4) {
+  const L = Math.hypot(b.x - a.x, b.y - a.y);
+  const K = Math.max(3, Math.min(24, Math.round(L / 5)));
+  let n = 0, hits = 0, pol = 0;
+  const vals = [];
+  for (let k = 0; k < K; k++) {
+    const f = (k + 0.5) / K;
+    const px = a.x + (b.x - a.x) * f, py = a.y + (b.y - a.y) * f;
+    const inside = colorAt(buf, w, h, px + nx * d, py + ny * d);
+    const outside = colorAt(buf, w, h, px - nx * d, py - ny * d);
+    if (!inside || !outside) continue;
+    n += 1;
+    const v = colorDiff(inside, outside);
+    vals.push(v);
+    if (v >= min) {
+      hits += 1;
+      pol += inside[0] + inside[1] + inside[2] >= outside[0] + outside[1] + outside[2] ? 1 : -1;
+    }
+  }
+  return { n, hits, cov: n ? hits / n : 0, pol, med: median(vals) };
+}
+
+/** 線分 a→b を、画像の中だけに切りつめる。返り値 { a, b, cutA, cutB }（cut = そのはしが画像のはしで切られた）。画像の外なら null */
+function clipToImage(a, b, w, h) {
+  let t0 = 0, t1 = 1;
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const edges = [[-dx, a.x], [dx, w - a.x], [-dy, a.y], [dy, h - a.y]];
+  for (const [pp, qq] of edges) {
+    if (Math.abs(pp) < 1e-9) { if (qq < 0) return null; continue; }
+    const r = qq / pp;
+    if (pp < 0) { if (r > t1) return null; if (r > t0) t0 = r; } else { if (r < t0) return null; if (r < t1) t1 = r; }
+  }
+  return {
+    a: { x: a.x + dx * t0, y: a.y + dy * t0 }, b: { x: a.x + dx * t1, y: a.y + dy * t1 },
+    cutA: t0 > 1e-6, cutB: t1 < 1 - 1e-6,
+  };
+}
+
+/**
+ * 四角 q を、紙ぜんたい（いちばん外側に見えているふち）へ広げる。広げられなければ null。
+ * 返り値 { pts, area, clipped }。clipped = 紙が画面からはみ出している（四すみのどれかが画面のはしにある）
+ */
+function outerFrame(buf, segs, lineList, w, h, q, tol) {
+  const frames = edgeFrames(q.pts);
+  const minSide = Math.min(w, h);
+  const step = Math.max(tol, 3);
+  const slack = minSide * 0.12; // すみが画面の外に出てよい限度（それより外なら、画面のはしを辺にする組み合わせで扱う）
+
+  // 1) 辺ごとの候補
+  const cands = frames.map((e) => {
+    const ux = (e.b.x - e.a.x) / e.len, uy = (e.b.y - e.a.y) / e.len;
+    const list = [{ type: 'own', px: e.a.x, py: e.a.y, ux, uy, dist: 0 }];
+    const outs = [];
+    for (const g of lineList) {
+      if (Math.abs(ux * g.uy - uy * g.ux) > SIN_PARALLEL) continue;
+      const ngx = -g.uy, ngy = g.ux;
+      const den = e.nx * ngx + e.ny * ngy;
+      if (Math.abs(den) < 0.5) continue;
+      // 辺の両はしから、外向きに何 px 進むと、この線に当たるか
+      const ta = ((e.a.x - g.px) * ngx + (e.a.y - g.py) * ngy) / den;
+      const tb = ((e.b.x - g.px) * ngx + (e.b.y - g.py) * ngy) / den;
+      if (Math.min(ta, tb) < -1 || (ta + tb) / 2 < step) continue;
+      const A2 = { x: e.a.x - e.nx * ta, y: e.a.y - e.ny * ta }, B2 = { x: e.b.x - e.nx * tb, y: e.b.y - e.ny * tb };
+      if (lineCover(g, A2, B2) < 0.4) continue; // 辺の正面に、線がじっさいにあること
+      const lc = lineContrast(buf, w, h, A2, B2, e.nx, e.ny);
+      if (lc.n < 4 || lc.cov < 0.5) continue;   // 両側の色が違う「ふち」であること
+      outs.push({ type: 'outer', px: g.px, py: g.py, ux: g.ux, uy: g.uy, dist: (ta + tb) / 2, line: g });
+    }
+    outs.sort((p, r) => p.dist - r.dist);
+    let last = -1e9;
+    for (const o of outs) {
+      if (o.dist - last < 2.5) continue; // 同じふちの二重線
+      last = o.dist;
+      list.push(o);
+      if (list.length > OUTER_PER_SIDE) break;
+    }
+    // 画面のはし（この辺の外向きに近いほう）
+    const bx = -e.nx, by = -e.ny;
+    list.push(Math.abs(bx) >= Math.abs(by)
+      ? { type: 'border', px: bx > 0 ? w : 0, py: 0, ux: 0, uy: 1, dist: 0 }
+      : { type: 'border', px: 0, py: by > 0 ? h : 0, ux: 1, uy: 0, dist: 0 });
+    return list;
+  });
+  if (!cands.some((l) => l.some((c) => c.type === 'outer'))) return null; // 外側に、ふちが1本もない
+
+  // 2) 組み合わせを作り、大きい順に並べる
+  /** 4本の線から四角を作る（すみ P＝線の交点、C＝画面の中へ寄せたすみ）。形にならなければ null */
+  const build = (sel) => {
+    const P = [];
+    for (let i = 0; i < 4; i++) {
+      const p = crossLines(sel[(i + 3) % 4], sel[i]);
+      if (!p || p.x < -slack || p.y < -slack || p.x > w + slack || p.y > h + slack) return null;
+      P.push(p);
+    }
+    const C = P.map((p) => ({ x: Math.max(0, Math.min(w, p.x)), y: Math.max(0, Math.min(h, p.y)) }));
+    let area2 = 0, pos = 0, neg = 0;
+    for (let k = 0; k < 4; k++) {
+      const u = C[k], v = C[(k + 1) % 4], t = C[(k + 2) % 4];
+      area2 += u.x * v.y - v.x * u.y;
+      const cr = (v.x - u.x) * (t.y - v.y) - (v.y - u.y) * (t.x - v.x);
+      if (cr > 1e-6) pos += 1; else if (cr < -1e-6) neg += 1;
+    }
+    if (pos && neg) return null; // へこんだ形
+    const area = Math.abs(area2) / 2;
+    if (area < q.area * OUTER_MIN_GAIN) return null;
+    return { sel, P, C, area };
+  };
+  const combos = [];
+  for (const s0 of cands[0]) for (const s1 of cands[1]) for (const s2 of cands[2]) for (const s3 of cands[3]) {
+    const sel = [s0, s1, s2, s3];
+    if (!sel.some((c) => c.type === 'outer')) continue; // 外側に「ふち」を1本も使わないなら、広げる根拠がない
+    const cb = build(sel);
+    if (cb) combos.push(cb);
+  }
+  if (!combos.length) return null;
+  combos.sort((a, b) => b.area - a.area);
+
+  // 3) 紙のふち・紙のすみだと確かめる
+  const onBorder = (p) => p.x < 1 || p.y < 1 || p.x > w - 1 || p.y > h - 1;
+  const validate = (cb) => {
+    const { sel, P, C } = cb;
+    if (!insideQuad(q.pts, C, tol)) return false;
+    const clipped = sel.some((c) => c.type === 'border') || P.some((p) => p.x < 0 || p.y < 0 || p.x > w || p.y > h);
+    if (maxCosine(C) > (clipped ? 0.8 : MAX_COS)) return false;
+    const cx = (C[0].x + C[1].x + C[2].x + C[3].x) / 4, cy = (C[0].y + C[1].y + C[2].y + C[3].y) / 4;
+    const real = (i) => sel[(i + 4) % 4].type !== 'border';
+    // すみ i（辺 i-1 と辺 i の間）が、画面の中にある「2本のふちが出会うすみ」か
+    const cornerIn = (i) => real(i - 1) && real(i) && !onBorder(P[i]) && P[i].x >= 0 && P[i].y >= 0 && P[i].x <= w && P[i].y <= h;
+    let sign = 0;
+    const meds = [];
+    for (let i = 0; i < 4; i++) {
+      const s = sel[i];
+      if (s.type === 'border') continue;
+      const vis = clipToImage(P[i], P[(i + 1) % 4], w, h);
+      if (!vis) return false;
+      const { a, b } = vis;
+      const L = Math.hypot(b.x - a.x, b.y - a.y);
+      if (L < minSide * 0.12) return false;
+      const ux = (b.x - a.x) / L, uy = (b.y - a.y) / L;
+      let nx = -uy, ny = ux;
+      if ((cx - a.x) * nx + (cy - a.y) * ny < 0) { nx = -nx; ny = -ny; }
+      const at = (t) => ({ x: a.x + ux * t, y: a.y + uy * t });
+      // 辺ぜんたい：両側の色が違う。外側の線なら、まっすぐな線分にも支えられている
+      const lc = lineContrast(buf, w, h, a, b, nx, ny);
+      if (lc.n < 4 || lc.cov < OUTER_COV) return false;
+      if (s.type === 'outer' && lineCover(s.line, a, b) < 0.45) return false;
+      meds.push(lc.med);
+      // 色の向き（内が明るい／暗い）が、ほかの辺とそろっている
+      const clear = Math.abs(lc.pol) >= lc.hits * 0.5;
+      if (clear) {
+        const sg = lc.pol > 0 ? 1 : -1;
+        if (sign && sign !== sg) return false;
+        sign = sg;
+      }
+      const strong = Math.max(MIN_CONTRAST, lc.med * OUTER_REL);
+      // 両はし
+      for (const end of [0, 1]) {
+        const ci = end === 0 ? i : (i + 1) % 4; // このはしの、すみの番号
+        const dir = end === 0 ? 1 : -1;         // すみから、辺の中へ向かう向き
+        const base = end === 0 ? 0 : L;
+        const span = (t0, t1, min) => lineContrast(buf, w, h, at(base + dir * t0), at(base + dir * t1), nx, ny, min);
+        if (cornerIn(ci)) {
+          // 紙のすみ：すみの近くまで、ふちが来ている。すみを越えた先へは、同じ強さのふちが続いていない
+          const near = span(L * 0.03, L * 0.18);
+          if (near.n >= 3 && near.cov < 0.5) return false;
+          const beyond = span(-L * 0.06, -L * 0.3, strong);
+          if (beyond.n >= 3 && beyond.cov >= 0.5 && (!clear || beyond.pol * lc.pol > 0)) return false;
+        } else {
+          // 画面のはしで切れている：はしのきわまで、ふちが来ている
+          const reach = span(0, Math.min(L / 2, Math.max(8, L * 0.12)));
+          if (reach.n >= 3 && reach.cov < 0.7) return false;
+        }
+      }
+      if (s.type === 'own') {
+        // もとの辺を延ばした分にも、もとの辺と同じくらいはっきりした「ふち」がある
+        // （名刺の辺を、机の上へ延ばしただけではない。木目のすじが続いているだけでもない）
+        const olds = [q.pts[i], q.pts[(i + 1) % 4]];
+        const own = lineContrast(buf, w, h, olds[0], olds[1], nx, ny);
+        const need = Math.max(MIN_CONTRAST, own.med * OUTER_REL);
+        const ends = [a, b];
+        for (const end of [0, 1]) {
+          const len = Math.hypot(olds[end].x - ends[end].x, olds[end].y - ends[end].y);
+          if (len < 3) continue;
+          const st = lineContrast(buf, w, h, ends[end], olds[end], nx, ny, need);
+          if (st.n >= 2 && st.cov < OUTER_COV) return false;
+        }
+      }
+    }
+    // どの辺も、いちばんはっきりした辺と比べて、弱すぎない（木目のすじを、紙のふちとみなさない）
+    if (Math.min(...meds) < Math.max(...meds) * OUTER_WEAK) return false;
+    // 紙のすみが、少なくとも1つ確かめられること（外側の線が作るすみ）
+    let evidence = false;
+    for (let i = 0; i < 4 && !evidence; i++) {
+      if (!cornerIn(i)) continue;
+      const p = sel[(i + 3) % 4], n = sel[i];
+      if (p.type === 'outer' && n.type === 'outer') {
+        // 2本とも外側の線：もとの四角のすぐ近くのすみだけ（遠くの机のかどや、ほかの物のかどを、紙のすみとみなさない）
+        if (p.dist <= OUTER_TIGHT * frames[i].len && n.dist <= OUTER_TIGHT * frames[(i + 3) % 4].len) evidence = true;
+      } else if (p.type === 'outer' || n.type === 'outer') {
+        evidence = true;
+      }
+    }
+    return evidence ? { pts: C, area: cb.area, clipped, sel } : false;
+  };
+  let found = null;
+  for (let i = 0; i < combos.length && i < OUTER_TRIES && !found; i++) found = validate(combos[i]);
+  if (!found) return null;
+  // 画面のはしを辺にした所は、その手前に紙のふちが見えていれば、そちらにする（遠い線から順に試す）
+  // （紙の下のふちが写っているのに、その先の机まで含めてしまわないように）
+  for (let i = 0; i < 4; i++) {
+    if (found.sel[i].type !== 'border') continue;
+    const outs = cands[i].filter((c) => c.type === 'outer').sort((p, r) => r.dist - p.dist);
+    for (const o of outs) {
+      const sel = found.sel.slice();
+      sel[i] = o;
+      const cb = build(sel);
+      const r = cb && validate(cb);
+      if (r) { found = r; break; }
+    }
+  }
+  return { pts: found.pts, area: found.area, clipped: found.clipped, sides: found.sel.map((c) => `${c.type}${c.type === 'outer' ? Math.round(c.dist) : ''}`) };
+}
+
+// ───────── 四すみを探す本体 ─────────
+
+function detect(cv, rgba, w, h, opts = {}) {
+  const mats = [];
+  const keep = (m) => { mats.push(m); return m; };
+  const frameArea = w * h;
+  const minArea = frameArea * MIN_AREA_RATIO;
+  const candidates = [];
+
+  /** 白黒の絵から輪郭を取り出し、「4つの角の、へこみのない形」を候補に足す */
+  const collect = (bin, method) => {
+    const contours = new cv.MatVector();
+    const hier = new cv.Mat();
+    try {
+      cv.findContours(bin, contours, hier, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+      const count = contours.size();
+      for (let i = 0; i < count; i++) {
+        const c = contours.get(i);
+        try {
+          if (cv.contourArea(c) < minArea) continue;
+          const tryShape = (shape) => {
+            const approx = new cv.Mat();
+            try {
+              cv.approxPolyDP(shape, approx, 0.02 * cv.arcLength(shape, true), true);
+              if (approx.rows !== 4 || !cv.isContourConvex(approx)) return false;
+              const area = cv.contourArea(approx);
+              if (area < minArea) return false;
+              const d = approx.data32S;
+              // 画素の番号 → 画素のまんなかの座標（+0.5）
+              const pts = [0, 1, 2, 3].map((k) => ({ x: d[k * 2] + 0.5, y: d[k * 2 + 1] + 0.5 }));
+              if (maxCosine(pts) > MAX_COS) return false;
+              candidates.push({ pts, area, method });
+              return true;
+            } finally {
+              approx.delete();
+            }
+          };
+          if (!tryShape(c)) {
+            // 指がかかった・角が欠けた場合に備えて、外側をぴんと張った形でもう一度
+            const hull = new cv.Mat();
+            try {
+              cv.convexHull(c, hull, false, true);
+              tryShape(hull);
+            } finally {
+              hull.delete();
+            }
+          }
+        } finally {
+          c.delete();
+        }
+      }
+    } finally {
+      contours.delete();
+      hier.delete();
+    }
+  };
+
+  let smooth; // 色の差を測るための、軽くぼかした写し（RGBA の並び）
+  let segs = []; // まっすぐな線分（四角の辺の「支え」を測るのにも使う）
+  let lineList = []; // 線分をまとめた、長い線（四角を組み立てる・広げるのに使う）
+  try {
+    const src = keep(new cv.Mat(h, w, cv.CV_8UC4));
+    src.data.set(rgba);
+    // 色の差を測る用：ざらつきだけ取る
+    const soft = keep(new cv.Mat());
+    cv.GaussianBlur(src, soft, new cv.Size(5, 5), 0, 0, cv.BORDER_DEFAULT);
+    smooth = new Uint8Array(soft.data); // 写しを取っておく（soft はこのあと片づける）
+
+    // 候補を集める用：文字や木目のような細かい模様をならす（ふちの位置はずれにくい）
+    const med = keep(new cv.Mat());
+    cv.medianBlur(src, med, 5);
+    const gray = keep(new cv.Mat());
+    cv.cvtColor(med, gray, cv.COLOR_RGBA2GRAY);
+    const planes = keep(new cv.MatVector());
+    cv.split(med, planes);
+    const channels = [gray, keep(planes.get(0)), keep(planes.get(1)), keep(planes.get(2))];
+
+    const kernel = keep(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3)));
+    const anchor = new cv.Point(-1, -1);
+    const border = cv.morphologyDefaultBorderValue();
+    const work = keep(new cv.Mat());
+    const edgeAll = keep(cv.Mat.zeros(h, w, cv.CV_8UC1)); // 4つの色それぞれのふちの線を重ねたもの（線分を拾う用）
+
+    // 机の色と違う所をひとかたまりにした形から
+    {
+      const medBuf = med.data;
+      const bg = borderColor(medBuf, w, h);
+      const dist = keep(new cv.Mat(h, w, cv.CV_8UC1));
+      const out = dist.data;
+      for (let i = 0, p = 0; i < out.length; i++, p += 4) {
+        const d = (Math.abs(medBuf[p] - bg[0]) + Math.abs(medBuf[p + 1] - bg[1]) + Math.abs(medBuf[p + 2] - bg[2])) / 2;
+        out[i] = d > 255 ? 255 : d;
+      }
+      const levels = [0, 30, 45, 60, 80]; // 0 は「大津の方法で自動」のしるし
+      for (const level of levels) {
+        if (level === 0) cv.threshold(dist, work, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+        else cv.threshold(dist, work, level, 255, cv.THRESH_BINARY);
+        // 木目などの細い筋で紙と机がつながらないよう、細い所を切る
+        cv.morphologyEx(work, work, cv.MORPH_OPEN, kernel, anchor, 2, cv.BORDER_CONSTANT, border);
+        collect(work, 'background');
+      }
+    }
+
+    for (const ch of channels) {
+      // ふちの線から
+      for (const [lo, hi] of [[20, 60], [50, 150]]) {
+        cv.Canny(ch, work, lo, hi, 3, false);
+        if (lo >= 50) cv.bitwise_or(edgeAll, work, edgeAll);
+        cv.dilate(work, work, kernel, anchor, 1, cv.BORDER_CONSTANT, border);
+        collect(work, 'canny');
+      }
+      // 明るさで二つに分けた形から（大津の方法＋決まった5段階）
+      cv.threshold(ch, work, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+      collect(work, 'threshold');
+      for (let level = 1; level <= 5; level++) {
+        cv.threshold(ch, work, (level * 255) / 6, 255, cv.THRESH_BINARY);
+        collect(work, 'threshold');
+      }
+    }
+
+    {
+      // ぼかしの弱い絵のふちも足す（上のふちは、細かい模様をならした絵から取るので、紙の細い白ふちが消えることがある）
+      const sg = keep(new cv.Mat());
+      cv.cvtColor(soft, sg, cv.COLOR_RGBA2GRAY);
+      cv.Canny(sg, work, 50, 150, 3, false);
+      cv.bitwise_or(edgeAll, work, edgeAll);
+    }
+    // まっすぐな線から四角を組み立てる
+    segs = findSegments(cv, edgeAll, w, h).concat(polySegments(cv, edgeAll, w, h)).sort((a, b) => b.len - a.len);
+    lineList = pickLines(groupLines(segs));
+    for (const q of lineQuads(lineList, w, h, minArea)) candidates.push(q);
+  } finally {
+    for (const m of mats) { try { m.delete(); } catch (e) { /* 片づけの失敗は無視 */ } }
+  }
+
+  // 調べるとき用：見つからなかったときも、候補とその確かさを返す（ふだんは返さない）
+  const segList = () => segs.map((g) => [Math.round(g.x1), Math.round(g.y1), Math.round(g.x2), Math.round(g.y2)]);
+  const miss = (extra = {}) => (opts.debug ? { corners: null, candidates: candidates.length, debug: { solid: [], segs: segs.length, segList: segList(), ...extra } } : null);
+  if (!candidates.length || !smooth) return miss({ cands: [] });
+
+  // 小さい四角（画面の1割未満）は、輪郭から取れて、4辺ともまっすぐなふちに支えられたものだけ
+  // （キーボードのキーや、絵柄の中の四角を選ばない。線から組み立てた小さい四角は、ずれやすいので使わない）
+  const tooSmall = (c) => c.area < frameArea * SMALL_AREA_RATIO && (c.grade !== 'strict' || c.method === 'lines');
+
+  // 4辺とも、内側と外側の色がはっきり違う四角だけを残す
+  // （小さすぎる四角は、ここで外す。絵柄の中の小さい四角が「いちばんはっきりした四角」になって、紙ぜんたいの四角をじゃましないように）
+  const solid = [];
+  for (const c of candidates) {
+    const st = edgeStats(smooth, w, h, c.pts);
+    const cs = st.map((v) => v.q25);
+    const weakest = Math.min(...cs);
+    c.cs = cs;
+    c.cov = st.map((v) => v.cov);
+    c.ends = st.map((v) => v.ends);
+    if (weakest >= MIN_CONTRAST) {
+      const cand = { ...c, contrast: weakest, grade: supportGrade(segs, c.pts) };
+      if (!tooSmall(cand)) solid.push(cand);
+    }
+  }
+  const candList = () => candidates.map((c) => ({ pts: c.pts, area: c.area / frameArea, method: c.method, cs: c.cs.map((v) => Math.round(v)),
+    sup: [0, 1, 2, 3].map((i) => { const s = sideSupport(segs, c.pts[i], c.pts[(i + 1) % 4]); return [+s.all.toFixed(2), +s.head.toFixed(2), +s.tail.toFixed(2)]; }) }));
+  if (!solid.length) return miss({ cands: candList() });
+
+  const tol = Math.max(4, Math.max(w, h) * 0.012);
+  const largest = (list) => list.reduce((m, c) => (!m || c.area > m.area * 1.02 || (c.area > m.area * 0.98 && c.contrast > m.contrast) ? c : m), null);
+
+  // ── (1) 輪郭から取った四角だけで選ぶ（色の差がいちばんはっきりした四角を基準にする、もとからの選び方） ──
+  const classic = solid.filter((c) => c.method !== 'lines');
+  let accepted = [];
+  let best = null;
+  if (classic.length) {
+    // いちばんはっきりした四角と、同じくらい確かな四角を「採用」する
+    const strongest = Math.max(...classic.map((c) => c.contrast));
+    const floor = Math.max(MIN_CONTRAST, strongest * REL_CONTRAST);
+    accepted = classic.filter((c) => c.contrast >= floor);
+    // 採用した四角を「帯の分だけ広げた形」の、ひと回り大きい四角も採用する。
+    // （白い面だけの四角 → 色つきの帯まで含めた紙ぜんたい、へ広げる。うしろの別の物や、机の明るい所へは広げない）
+    const rest = classic.filter((c) => c.contrast < floor);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (let i = rest.length - 1; i >= 0; i--) {
+        const c = rest[i];
+        if (accepted.some((a) => c.area > a.area * 1.04 && isBandExpansion(a.pts, c.pts, tol))) {
+          accepted.push(c);
+          rest.splice(i, 1);
+          grew = true;
+        }
+      }
+    }
+    // 採用した中で、いちばん大きいものを選ぶ（ほぼ同じ大きさなら、はっきりしているほう）
+    best = largest(accepted);
+  }
+
+  const bySize = (list) => list.slice().sort((p, q) => q.area - p.area);
+
+  // ── (2) まっすぐなふちに4辺とも支えられた四角（strict）で、見直す・補う ──
+  const strict = solid.filter((c) => c.grade === 'strict');
+  let alts = []; // 最後の確かめで落ちたときに、次に試す四角（選びたい順）
+  if (best) {
+    if (best.grade !== 'strict') {
+      // 選んだ四角のふちが、まっすぐな線に支えられていない。中に strict な四角があれば、紙はそちら
+      // （机の一部までふくんだ四角や、机そのものを選んでしまうのを防ぐ）
+      const inner = strict.filter((c) => c.area >= best.area * 0.3 && insideQuad(c.pts, best.pts, tol));
+      if (inner.length) best = largest(inner);
+    }
+    // 選んだ四角をすっぽりふくむ strict な四角があれば、紙ぜんたいはそちら（絵柄の中の四角を選ばない）
+    //   ・選んだ四角のふちがまっすぐな線に支えられている（それだけで紙らしい）ときは、「帯の分だけ広げた形」に限る
+    //     （名刺の下のノートやマット・写真のふちなど、ひと回り大きい別の物へは広げない）
+    //   ・線から組み立てた四角は、4辺ともすみで終わっているものだけ（木目のすじや机のはしまで広げた四角を選ばない）
+    const outer = strict.filter((c) => c.area > best.area * 1.04 && insideQuad(best.pts, c.pts, tol)
+      && (!best.grade || isBandExpansion(best.pts, c.pts, tol))
+      && (c.method !== 'lines' || cornersClosed(smooth, segs, w, h, c.pts)));
+    if (outer.length) { if (best.method !== 'lines') alts = [best]; best = largest(outer); } // 落ちたら、輪郭から選んだ四角へ戻す
+  } else if (strict.length) {
+    // 輪郭からは四角が取れなかった（木目の机・絵柄の多い紙など）。まっすぐなふちから組み立てた四角を使う
+    best = largest(strict);
+    const partial = solid.filter((c) => c.grade === 'partial' && c.area > best.area * 1.1 && insideQuad(best.pts, c.pts, tol));
+    if (partial.length) best = largest(partial); // すみに指がかかった紙の中の、絵柄の四角を選ばない
+    alts = bySize(strict).concat(bySize(solid.filter((c) => c.grade === 'partial')));
+  } else {
+    const partial = solid.filter((c) => c.grade === 'partial');
+    best = largest(partial);
+    alts = bySize(partial);
+  }
+  if (!best) return miss({ cands: candList() });
+
+  // ── (3) 紙の中の区切り（写真の帯・色の帯・罫線）で止まっていたら、紙ぜんたいへ広げる ──
+  // 選んだ四角の1辺を、その外側にある「ほぼ平行な、まっすぐな線」に置きかえた四角を作る（となりの2辺は、そのまま延ばす）。
+  //   ・新しい辺は、すみからすみまで線に支えられ、内外の色もはっきり違う
+  //   ・新しい辺の線は、すみで終わっている（机のはしやキーボードのふちは、すみを越えて続く）。
+  //     画像のはしで測れないときは、延ばした辺の、すみの近くで内外の色がそろって違うこと
+  //   ・延ばした2辺は、半分以上で内外の色が違う（途中に写真の帯があってもよい）
+  // を満たすものがあれば、そちらを選ぶ。
+  const grow = (start) => {
+    let best = start;
+    for (let round = 0; round < 4; round++) {
+      let next = null;
+      const cx = (best.pts[0].x + best.pts[1].x + best.pts[2].x + best.pts[3].x) / 4, cy = (best.pts[0].y + best.pts[1].y + best.pts[2].y + best.pts[3].y) / 4;
+      for (let i = 0; i < 4; i++) {
+        const a = best.pts[i], b = best.pts[(i + 1) % 4], pa = best.pts[(i + 3) % 4], nb = best.pts[(i + 2) % 4];
+        const L = Math.hypot(b.x - a.x, b.y - a.y);
+        if (L < 1) continue;
+        const ux = (b.x - a.x) / L, uy = (b.y - a.y) / L;
+        const la = Math.hypot(a.x - pa.x, a.y - pa.y), lb = Math.hypot(b.x - nb.x, b.y - nb.y);
+        const sideA = { px: pa.x, py: pa.y, ux: (a.x - pa.x) / la, uy: (a.y - pa.y) / la };
+        const sideB = { px: nb.x, py: nb.y, ux: (b.x - nb.x) / lb, uy: (b.y - nb.y) / lb };
+        for (const g of lineList) {
+          if (Math.abs(ux * g.uy - uy * g.ux) > SIN_GROW) continue;
+          const A2 = crossLines(sideA, g), B2 = crossLines(sideB, g);
+          if (!A2 || !B2) continue;
+          // 新しいすみは、もとのすみより外側（となりの辺を延ばした先）
+          const ta = (A2.x - pa.x) * sideA.ux + (A2.y - pa.y) * sideA.uy, tb = (B2.x - nb.x) * sideB.ux + (B2.y - nb.y) * sideB.uy;
+          const step = Math.max(tol, Math.min(la, lb) * 0.05);
+          if (ta < la + step || tb < lb + step) continue;
+          if ([A2, B2].some((p) => p.x < -2 || p.y < -2 || p.x > w + 2 || p.y > h + 2)) continue;
+          const pts = best.pts.map((p) => ({ x: p.x, y: p.y }));
+          pts[i] = A2; pts[(i + 1) % 4] = B2;
+          let area2 = 0;
+          for (let k = 0; k < 4; k++) { const u = pts[k], v = pts[(k + 1) % 4]; area2 += u.x * v.y - v.x * u.y; }
+          const area = Math.abs(area2) / 2;
+          if (area < best.area * 1.04 || area < frameArea * 0.15 || maxCosine(pts) > MAX_COS) continue;
+          if (next && area <= next.area) continue;
+          const sup = sideSupport(segs, A2, B2);
+          const st = edgeStats(smooth, w, h, pts);
+          const iPrev = (i + 3) % 4, iNext = (i + 1) % 4;
+          const os = overshootEnds(segs, A2, B2, w, h);
+          if (sup.all < 0.7) continue;
+          if (st[i].q25 < MIN_CONTRAST || st[iPrev].cov < 0.55 || st[iNext].cov < 0.55) continue;
+          // 新しい辺が、すみで終わっているか（線が先へ続いていない／続いていても色の差は続いていない／延ばした辺のすみ近くが確か）
+          const endA = (os[0] >= 0 && (os[0] < 0.35 || st[i].c0 <= 3)) || st[iPrev].e1 >= GROW_ENDS;
+          const endB = (os[1] >= 0 && (os[1] < 0.35 || st[i].c1 <= 3)) || st[iNext].e0 >= GROW_ENDS;
+          if (!endA || !endB) continue;
+          const cs = st.map((v) => v.q25);
+          next = { pts, area, method: best.method, grade: 'wide', cs, cov: st.map((v) => v.cov), ends: st.map((v) => v.ends), contrast: Math.min(...cs) };
+        }
+      }
+      if (!next) break;
+      best = next;
+    }
+    return best;
+  };
+
+  // どれかの辺の線が、すみを越えて先へ続いている四角は、紙ぜんたいではない
+  // （紙の中の区切りで止まった四角・机のはしやキーボードのふちまで広がった四角・となり合うキーの列）
+  const runsOn = (c) => {
+    if (c.method !== 'lines') return false;
+    const st = edgeStats(smooth, w, h, c.pts);
+    for (let i = 0; i < 4; i++) {
+      const os = overshootEnds(segs, c.pts[i], c.pts[(i + 1) % 4], w, h);
+      if ((os[0] >= OVERSHOOT && st[i].c0 >= 6) || (os[1] >= OVERSHOOT && st[i].c1 >= 6)) return true;
+    }
+    return false;
+  };
+  // 選んだ四角を広げて、確かめる。落ちたら、次の四角で同じことをする（MAX_ALTS 個まで）
+  // （いちばん大きい四角が「写真の中の線」を辺にしていて落ちても、その内側の、紙の白い面から広げ直せる）
+  let chosen = null;
+  const tried = []; // 調べるとき用：試した四角と、落ちた理由
+  for (const cand of [best].concat(alts.filter((c) => c !== best).slice(0, MAX_ALTS))) {
+    const g = grow(cand);
+    const small = tooSmall(g), runs = !small && runsOn(g);
+    if (opts.debug) tried.push({ pts: g.pts, grade: g.grade, method: g.method, area: g.area / frameArea, small, runs });
+    if (!small && !runs) { chosen = g; break; }
+  }
+  const solidList = () => solid.map((c) => ({ pts: c.pts, area: c.area / frameArea, contrast: Math.round(c.contrast), method: c.method, grade: c.grade }));
+  if (!chosen) return miss({ cands: candList(), solid: solidList(), tried });
+  best = chosen;
+
+  // ── (4) 紙の中の絵柄（写真の枠など）を選んでいたら、いちばん外側に見えている紙のふちへ広げる ──
+  // 紙が画面からはみ出しているときは、画面のはしまでの四角を返す（clipped。かざしている間は「少し離してください」になる）
+  let clipped = false;
+  const outerLog = []; // 調べるとき用：広げる前の四角と、どの辺をどう広げたか
+  for (let round = 0; round < 2 && !clipped; round++) {
+    const o = outerFrame(smooth, segs, lineList, w, h, best, tol);
+    if (!o) break;
+    outerLog.push({ from: best.pts, fromGrade: best.grade, sides: o.sides });
+    best = { ...best, pts: o.pts, area: o.area, grade: 'outer' };
+    clipped = o.clipped;
+  }
+
+  // 仕上げ：辺を寄せ直す（大きく1回、細かく1回）。画面のはしまでの四角は、そのまま
+  let pts = best.pts;
+  if (!clipped) {
+    pts = refineQuad(smooth, w, h, pts, 5);
+    pts = refineQuad(smooth, w, h, pts, 2);
+  }
+  return {
+    corners: pts,
+    clipped,
+    method: best.method,
+    grade: best.grade,
+    areaRatio: best.area / frameArea,
+    contrast: Math.round(best.contrast),
+    candidates: candidates.length,
+    // 調べるとき用：確かめに通った四角ぜんぶ（ふだんは返さない）
+    debug: opts.debug ? { raw: best.pts, outer: outerLog, cands: candList(), segs: segs.length, segList: segList(), solid: solid.map((c) => ({ pts: c.pts, area: c.area / frameArea, contrast: Math.round(c.contrast), method: c.method, grade: c.grade, accepted: accepted.includes(c) })) } : undefined,
+  };
+}
+
+self.onmessage = async (ev) => {
+  const m = ev.data || {};
+  if (m.type === 'init') {
+    try {
+      await init(m.url);
+      self.postMessage({ type: 'ready' });
+    } catch (e) {
+      initPromise = null;
+      self.postMessage({ type: 'init-error', message: String((e && e.message) || e) });
+    }
+    return;
+  }
+  if (m.type === 'detect') {
+    const t0 = Date.now();
+    try {
+      if (!cvMod) throw new Error('not ready');
+      const res = detect(cvMod, new Uint8ClampedArray(m.data), m.width, m.height, { debug: !!m.debug });
+      self.postMessage({
+        type: 'result', id: m.id, ms: Date.now() - t0,
+        corners: res ? res.corners : null,
+        method: res ? res.method : null,
+        grade: res ? res.grade : null,
+        clipped: res ? !!res.clipped : false,
+        areaRatio: res ? res.areaRatio : null,
+        contrast: res ? res.contrast : null,
+        candidates: res ? res.candidates : 0,
+        debug: res ? res.debug : undefined,
+      });
+    } catch (e) {
+      self.postMessage({ type: 'result', id: m.id, corners: null, error: String((e && e.message) || e) });
+    }
+  }
+};
